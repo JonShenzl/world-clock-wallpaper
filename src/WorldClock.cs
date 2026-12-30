@@ -19,8 +19,8 @@ using System.Windows.Threading;
 [assembly: System.Reflection.AssemblyCompany("Jon.Shen")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright \u00A9 2026 Jon.Shen (Jon.Shen@Foxmail.com). Non-commercial use only; attribution required.")]
 [assembly: System.Reflection.AssemblyDescription("World Clock Wallpaper | Jon.Shen | Jon.shen@Foxmail.com")]
-[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.6.0.0")]
 
 namespace WorldClockWallpaper
 {
@@ -36,11 +36,52 @@ namespace WorldClockWallpaper
 
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
+        public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
 
+        public const uint MONITORINFOF_PRIMARY = 0x00000001;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, ref RECT rect, IntPtr data);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO info);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr FindWindow(string cls, string win);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentProcessId();
 
         [DllImport("user32.dll")]
         public static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
@@ -55,7 +96,59 @@ namespace WorldClockWallpaper
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     }
 
-    public class ClockWindow : Window
+    internal sealed class MonitorInfo
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+        public int WorkLeft;
+        public int WorkTop;
+        public int WorkRight;
+        public int WorkBottom;
+        public bool IsPrimary;
+
+        public int Width { get { return Right - Left; } }
+        public int Height { get { return Bottom - Top; } }
+
+        public static List<MonitorInfo> GetAll()
+        {
+            var list = new List<MonitorInfo>();
+            Native.MonitorEnumProc callback = delegate(IntPtr hMonitor, IntPtr hdc, ref Native.RECT rect, IntPtr data)
+            {
+                var info = new Native.MONITORINFO();
+                info.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
+                if (Native.GetMonitorInfo(hMonitor, ref info))
+                {
+                    list.Add(new MonitorInfo
+                    {
+                        Left = info.rcMonitor.Left,
+                        Top = info.rcMonitor.Top,
+                        Right = info.rcMonitor.Right,
+                        Bottom = info.rcMonitor.Bottom,
+                        WorkLeft = info.rcWork.Left,
+                        WorkTop = info.rcWork.Top,
+                        WorkRight = info.rcWork.Right,
+                        WorkBottom = info.rcWork.Bottom,
+                        IsPrimary = (info.dwFlags & Native.MONITORINFOF_PRIMARY) != 0
+                    });
+                }
+                return true;
+            };
+
+            Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero);
+
+            list.Sort(delegate(MonitorInfo a, MonitorInfo b)
+            {
+                int cmp = a.Left.CompareTo(b.Left);
+                return cmp != 0 ? cmp : a.Top.CompareTo(b.Top);
+            });
+
+            return list;
+        }
+    }
+
+    internal class ClockWindow : Window
     {
         private readonly TextBlock _hour;
         private readonly TextBlock _minute;
@@ -77,6 +170,9 @@ namespace WorldClockWallpaper
         private readonly SolidColorBrush _redDots = new SolidColorBrush(Color.FromRgb(232, 62, 48));
         private bool? _dotsRed;
 
+        private readonly MonitorInfo _monitor;
+        private readonly double _pixelsPerDiu;
+
         // 天光色板：按当地小时取色（深夜 → 黎明 → 白天 → 黄昏 → 深夜）
         private static readonly double[] SkyHours = { 0, 5, 6.5, 8.5, 12, 16.5, 18.5, 20.5, 24 };
         private static readonly Color[] SkyTop =
@@ -94,11 +190,15 @@ namespace WorldClockWallpaper
 
         private static readonly string[] Weekdays = { "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六" };
 
-        public ClockWindow()
+        public ClockWindow(MonitorInfo monitor, double pixelsPerDiu)
         {
             LoadSettings();
 
-            double screenH = SystemParameters.PrimaryScreenHeight;
+            _monitor = monitor;
+            _pixelsPerDiu = pixelsPerDiu > 0 ? pixelsPerDiu : 1.0;
+
+            // 按当前显示器高度（DIU）计算比例，保证每块屏上的时钟相对大小一致
+            double screenH = _monitor.Height / _pixelsPerDiu;
 
             Title = "World Clock Wallpaper";
             WindowStyle = WindowStyle.None;
@@ -414,19 +514,35 @@ namespace WorldClockWallpaper
         protected override void OnContentRendered(EventArgs e)
         {
             base.OnContentRendered(e);
-            PlaceAtDesktopCorner();
+            PlaceOnMonitor();
             StickToDesktopLayer();
         }
 
-        private void PlaceAtDesktopCorner()
+        protected override void OnClosed(EventArgs e)
         {
-            double screenW = SystemParameters.PrimaryScreenWidth;
-            double screenH = SystemParameters.PrimaryScreenHeight;
-            double gap = screenH * 0.05;
-            double taskbar = screenH - SystemParameters.WorkArea.Bottom;
+            _clockTimer.Stop();
+            _layerTimer.Stop();
+            base.OnClosed(e);
+        }
 
-            Left = screenW - ActualWidth - gap;
-            Top = screenH - ActualHeight - gap - (taskbar > 0 ? taskbar : 0);
+        private void PlaceOnMonitor()
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            // 物理像素定位：避开该显示器自己的工作区（任务栏）与屏幕边缘
+            double gapPx = _monitor.Height * 0.05;
+            double widthPx = ActualWidth * _pixelsPerDiu;
+            double heightPx = ActualHeight * _pixelsPerDiu;
+
+            int x = (int)Math.Round(_monitor.WorkRight - widthPx - gapPx);
+            int y = (int)Math.Round(_monitor.WorkBottom - heightPx - gapPx);
+
+            Native.SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0,
+                Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
         }
 
         private void StickToDesktopLayer()
@@ -443,25 +559,135 @@ namespace WorldClockWallpaper
                 return;
             }
 
-            // 目标位置：紧贴桌面窗口上方的空档（Progman 之前的那一层）
+            // 从桌面窗口向上扫描：遇到本窗口之前若先遇到其他可见窗口，说明时钟已不在桌面层
             IntPtr floor = Native.GetWindow(progman, Native.GW_HWNDPREV);
-            if (floor == hwnd)
+            IntPtr cursor = floor;
+            bool inDesktopLayer = false;
+            while (cursor != IntPtr.Zero)
+            {
+                if (cursor == hwnd)
+                {
+                    inDesktopLayer = true;
+                    break;
+                }
+
+                if (IsObstructingWindow(cursor))
+                {
+                    break;
+                }
+
+                cursor = Native.GetWindow(cursor, Native.GW_HWNDPREV);
+            }
+
+            if (inDesktopLayer)
             {
                 return;
             }
 
+            // 目标位置：紧贴桌面窗口上方的空档（Progman 之前的那一层）
             Native.SetWindowPos(hwnd, floor != IntPtr.Zero ? floor : new IntPtr(Native.HWND_TOP), 0, 0, 0, 0,
                 Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+        }
+
+        // 可见、有实际面积、且不属于本程序的窗口，视为桌面层之上的遮挡窗口
+        private static bool IsObstructingWindow(IntPtr hwnd)
+        {
+            if (!Native.IsWindowVisible(hwnd))
+            {
+                return false;
+            }
+
+            Native.RECT rect;
+            if (!Native.GetWindowRect(hwnd, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top)
+            {
+                return false;
+            }
+
+            uint pid;
+            Native.GetWindowThreadProcessId(hwnd, out pid);
+            return pid != Native.GetCurrentProcessId();
         }
     }
 
     internal static class Program
     {
+        private static readonly List<ClockWindow> Windows = new List<ClockWindow>();
+        private static string _monitorSignature = string.Empty;
+        private static DispatcherTimer _watchTimer;
+
         [STAThread]
         private static void Main()
         {
-            var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-            app.Run(new ClockWindow());
+            var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            app.Startup += delegate
+            {
+                SyncMonitors();
+
+                // 插拔显示器 / 改分辨率 / 改缩放后自动重建窗口
+                _watchTimer = new DispatcherTimer(DispatcherPriority.Background)
+                {
+                    Interval = TimeSpan.FromSeconds(2)
+                };
+                _watchTimer.Tick += delegate { SyncMonitors(); };
+                _watchTimer.Start();
+            };
+            app.Run();
+        }
+
+        private static void SyncMonitors()
+        {
+            List<MonitorInfo> monitors = MonitorInfo.GetAll();
+            if (monitors.Count == 0)
+            {
+                return;
+            }
+
+            string signature = BuildSignature(monitors);
+            if (signature == _monitorSignature && Windows.Count == monitors.Count)
+            {
+                return;
+            }
+
+            foreach (ClockWindow window in Windows)
+            {
+                window.Close();
+            }
+            Windows.Clear();
+
+            // WPF 的 DIU 与物理像素换算比例（以主屏为准）
+            double pixelsPerDiu = 1.0;
+            MonitorInfo primary = monitors.Find(delegate(MonitorInfo m) { return m.IsPrimary; });
+            if (primary != null && SystemParameters.PrimaryScreenHeight > 0)
+            {
+                pixelsPerDiu = primary.Height / SystemParameters.PrimaryScreenHeight;
+            }
+
+            foreach (MonitorInfo monitor in monitors)
+            {
+                var window = new ClockWindow(monitor, pixelsPerDiu);
+                window.Show();
+                Windows.Add(window);
+            }
+
+            _monitorSignature = signature;
+        }
+
+        private static string BuildSignature(List<MonitorInfo> monitors)
+        {
+            var sb = new StringBuilder();
+            foreach (MonitorInfo monitor in monitors)
+            {
+                sb.Append(monitor.Left).Append(',')
+                  .Append(monitor.Top).Append(',')
+                  .Append(monitor.Right).Append(',')
+                  .Append(monitor.Bottom).Append(',')
+                  .Append(monitor.WorkLeft).Append(',')
+                  .Append(monitor.WorkTop).Append(',')
+                  .Append(monitor.WorkRight).Append(',')
+                  .Append(monitor.WorkBottom).Append(',')
+                  .Append(monitor.IsPrimary ? '1' : '0').Append(';');
+            }
+            return sb.ToString();
         }
     }
 }
